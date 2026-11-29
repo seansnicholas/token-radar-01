@@ -36,6 +36,126 @@
     var maturity = m.maturity_floor + (Math.min(Math.max(age, 0), m.maturity_days) / m.maturity_days) * m.maturity_range;
     return Math.max(1, Math.round(row.tvl_usd * row.ratio * growthMult * maturity));
   }
+  // The implied value with the maturity multiplier set to 1: the same
+  // formula, without the age factor, so the top-two order can be tested
+  // against the assumption that age should matter.
+  function noAgeOf(row) {
+    return Math.max(1, Math.round(row.tvl_usd * row.ratio * row.growth_multiplier));
+  }
+  // The top two rows, compared factor by factor from the data itself:
+  // TVL, peer ratio, growth and age. No name is special-cased, so the
+  // panel stays right if another protocol takes either spot.
+  function topTwo() {
+    var a = DATA.rows[0], b = DATA.rows[1];
+    if (!a || !b) return null;
+    var na = noAgeOf(a), nb = noAgeOf(b);
+    var edges = [
+      { key: 'TVL', edge: a.tvl_usd / b.tvl_usd - 1 },
+      { key: 'peer ratio', edge: a.ratio / b.ratio - 1 },
+      { key: 'growth', edge: a.growth_multiplier / b.growth_multiplier - 1 },
+      { key: 'age', edge: a.maturity_multiplier / b.maturity_multiplier - 1 },
+    ];
+    var wins = edges.filter(function (e) { return e.edge > 0.0005; });
+    var losses = edges.filter(function (e) { return e.edge < -0.0005; });
+    function pct(e) { return (Math.abs(e.edge) * 100).toFixed(1) + '%'; }
+    var reason;
+    if (wins.length === 0) {
+      reason = a.name + ' leads only on the peer ratio: no TVL, growth or age factor favours it over ' + b.name + '.';
+    } else if (losses.length === 0) {
+      reason = a.name + ' leads on every factor: ' + wins.map(function (e) { return e.key + ' (+' + pct(e) + ')'; }).join(', ') + '.';
+    } else {
+      reason = a.name + ' leads on ' + wins.map(function (e) { return e.key + ' (+' + pct(e) + ')'; }).join(', ') + ', outweighing ' + b.name + '\'s ' + losses.map(function (e) { return e.key + ' (+' + pct(e) + ')'; }).join(' and ') + '.';
+    }
+    var sameCategory = a.category === b.category;
+    var bothGlobal = a.ratio_source === 'global' && b.ratio_source === 'global';
+    var catMedian = a.category_median !== null && a.category_median === b.category_median ? a.category_median : null;
+    return {
+      a: a, b: b, noAgeA: na, noAgeB: nb,
+      noAgeLeader: na >= nb ? a : b, noAgeGap: Math.abs(na - nb),
+      gap: a.implied_value_usd - b.implied_value_usd,
+      reason: reason, sameCategory: sameCategory, bothGlobal: bothGlobal,
+      catMedian: catMedian,
+      scale: catMedian !== null && a.ratio > 0 ? catMedian / a.ratio : null,
+    };
+  }
+  // The ranking-uncertainty note for a top-two detail view, computed from
+  // the same comparison as the board panel instead of hard-coded numbers.
+  function duelWarn(row) {
+    var d = topTwo();
+    if (!d) return null;
+    if (row.slug !== d.a.slug && row.slug !== d.b.slug) return null;
+    var other = row.slug === d.a.slug ? d.b : d.a;
+    var mine = row.slug === d.a.slug ? d.noAgeA : d.noAgeB;
+    var theirs = row.slug === d.a.slug ? d.noAgeB : d.noAgeA;
+    var text = 'Ranking uncertainty: without the maturity multiplier this row would be ' + fmtFull(mine) + ', while ' + other.name + ' would be ' + fmtFull(theirs) + ', so ' + d.noAgeLeader.name + ' would rank first by about ' + fmtUsd(d.noAgeGap) + '. Rank 1 vs rank 2 therefore depends on the maturity assumption, not only on TVL or growth.';
+    if (d.sameCategory && d.bothGlobal && d.catMedian !== null) {
+      var peerWord = d.a.category_peers === 1 ? 'the category\u2019s only live-token peer' : 'the category median';
+      text += ' Using ' + peerWord + ' (ratio ' + d.catMedian.toFixed(2) + ') would scale both values about ' + d.scale.toFixed(1) + 'x and keep the order, but change the absolute values completely.';
+    }
+    return el('p', { class: 'warn' }, el('b', { text: 'Without the age factor, ' + d.noAgeLeader.name + ' would rank #1 by ' + fmtUsd(d.noAgeGap) + '. ' }), text);
+  }
+  function duelPanel() {
+    var d = topTwo();
+    if (!d) return null;
+    var a = d.a, b = d.b;
+    function row(label, ca, cb) {
+      return el('tr', null, el('th', { scope: 'row', text: label }), el('td', { class: 'num' }, ca), el('td', { class: 'num' }, cb));
+    }
+    function ratioSrc(r) {
+      return r.ratio_source === 'category'
+        ? 'category median, ' + r.category_peers + ' peers'
+        : 'global median, ' + r.category_peers + ' peer' + (r.category_peers === 1 ? '' : 's') + ' in ' + (r.category || 'Other');
+    }
+    var gapText = 'Gap with the age factor: ' + fmtFull(d.gap) + ' (' + a.name + ' ahead). Without it, ' + d.noAgeLeader.name + ' would lead by ' + fmtFull(d.noAgeGap) + ' — the top-two order depends on the age assumption.';
+    var compText;
+    if (d.bothGlobal) {
+      var peerWord = a.category_peers === 1 ? 'only 1 live-token peer' : a.category_peers + ' live-token peers';
+      compText = 'Both use the global median ratio ' + a.ratio.toFixed(10) + ' over ' + DATA.global_peers + ' live-token protocols: ' + (a.category || 'Other') + ' has ' + peerWord + ', too few to trust as a category median.';
+      if (d.sameCategory && d.catMedian !== null) {
+        compText += ' Using the category median (' + d.catMedian.toFixed(4) + ') would scale both values about ' + d.scale.toFixed(1) + 'x and keep the order, but change the absolute values completely.';
+      }
+    } else {
+      compText = a.name + ' uses the ' + a.ratio_source + ' ratio (' + a.ratio.toFixed(10) + '); ' + b.name + ' uses the ' + b.ratio_source + ' ratio (' + b.ratio.toFixed(10) + '). The ratio itself also moves the order.';
+    }
+    var noAgeLeaderVal = d.noAgeLeader === a ? d.noAgeA : d.noAgeB;
+    function resultRow(label, leader, value, gap) {
+      return el('tr', null,
+        el('th', { scope: 'row', text: label }),
+        el('td', null, el('b', { text: leader.name }), ' — ' + fmtFull(value)),
+        el('td', { class: 'num' }, 'ahead by ' + fmtFull(gap)));
+    }
+    return el('section', { class: 'panel duel' },
+      el('h2', { text: 'Top two, head to head' }),
+      el('div', { class: 'table-wrap' }, el('table', { class: 'results' },
+        el('tbody', null,
+          resultRow('With the age factor', a, a.implied_value_usd, d.gap),
+          resultRow('Without the age factor', d.noAgeLeader, noAgeLeaderVal, d.noAgeGap)))),
+      el('p', { class: 'reason' }, el('b', { text: d.reason })),
+      el('details', { class: 'calc' },
+        el('summary', { text: 'Show the calculation' }),
+        el('div', { class: 'table-wrap' }, el('table', null,
+          el('caption', { text: 'The two strongest implied values, factor by factor. Every number is recomputed from the snapshot and the model.' }),
+          el('thead', null, el('tr', null,
+            el('th', { scope: 'col', text: '' }),
+            el('th', { scope: 'col', class: 'num', text: 'Rank 1 · ' + a.name }),
+            el('th', { scope: 'col', class: 'num', text: 'Rank 2 · ' + b.name }))),
+          el('tbody', null,
+            row('Implied value', fmtFull(a.implied_value_usd), fmtFull(b.implied_value_usd)),
+            row('Without the age factor', fmtFull(d.noAgeA), fmtFull(d.noAgeB)),
+            row('TVL', fmtFull(a.tvl_usd), fmtFull(b.tvl_usd)),
+            row('Seven-day growth', fmtPct(a.change_7d), fmtPct(b.change_7d)),
+            row('Age with no token', fmtAge(a.age_days), fmtAge(b.age_days)),
+            row('Growth multiplier', a.growth_multiplier.toFixed(4), b.growth_multiplier.toFixed(4)),
+            row('Maturity multiplier', a.maturity_multiplier.toFixed(4), b.maturity_multiplier.toFixed(4)),
+            el('tr', null, el('th', { scope: 'row', text: 'Peer ratio (mcap / TVL)' }),
+              el('td', { class: 'num' }, a.ratio.toFixed(10), el('span', { class: 'sub', text: ' · ' + ratioSrc(a) })),
+              el('td', { class: 'num' }, b.ratio.toFixed(10), el('span', { class: 'sub', text: ' · ' + ratioSrc(b) }))),
+            el('tr', null, el('th', { scope: 'row', text: 'Evidence' }),
+              el('td', { class: 'num' }, el('span', { class: 'badge ' + a.evidence, text: a.evidence })),
+              el('td', { class: 'num' }, el('span', { class: 'badge ' + b.evidence, text: b.evidence })))))),
+        el('p', { class: 'sub', text: gapText }),
+        el('p', { class: 'sub', text: compText })));
+  }
   function el(tag, attrs) {
     var node = document.createElement(tag);
     if (attrs) Object.keys(attrs).forEach(function (k) {
@@ -268,8 +388,7 @@
         el('p', { class: 'sub', text: 'Ratio shown to 10 decimal places; the page recomputes with the full ratio, so the equation above lands on the same dollar figure.' }),
         el('p', { class: 'sub', text: ratioText }),
         el('p', { class: 'sub', text: 'The page recomputes this row as ' + fmtFull(recomputed) + (recomputed === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' Evidence: ' + row.evidence + '.' }),
-        row.slug === 'steakhouse-financial' ? el('p', { class: 'warn' }, el('b', { text: 'Without the age factor, Sentora would rank #1 by $14.2M. ' }), 'Ranking uncertainty: without the maturity multiplier this row would be $582,352,442, while Sentora Curator would be $596,559,064, so Sentora would rank first by about $14.2M. Rank 1 vs rank 2 therefore depends on the maturity assumption, not only on TVL or growth. Using the category\u2019s only live-token peer (ratio 2.97) would scale both values about 13.9x and keep the order, but change the absolute values completely.') : null,
-        row.slug === 'sentora-curator' ? el('p', { class: 'warn' }, el('b', { text: 'Without the age factor, Sentora would rank #1 by $14.2M. ' }), 'Ranking uncertainty: without the maturity multiplier this row would be $596,559,064, while Steakhouse Financial would be $582,352,442, so this row would rank first by about $14.2M. Rank 1 vs rank 2 therefore depends on the maturity assumption, not only on TVL or growth. Using the category\u2019s only live-token peer (ratio 2.97) would scale both values about 13.9x and keep the order, but change the absolute values completely.') : null),
+        duelWarn(row)),
       el('section', null,
         el('h3', { text: 'Why it qualifies' }),
         el('ul', { class: 'checklist' },
@@ -299,6 +418,8 @@
     var shell = el('div', { class: 'shell' });
     shell.appendChild(header());
     shell.appendChild(lede());
+    var duel = duelPanel();
+    if (duel) shell.appendChild(duel);
     shell.appendChild(controls());
     shell.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
     if (state.tab === 'pre-token') shell.appendChild(modelPanel());

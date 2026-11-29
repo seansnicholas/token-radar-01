@@ -145,6 +145,8 @@ export interface RadarRow {
   ratio: number;
   ratio_source: 'category' | 'global';
   category_peers: number;
+  /** Median mcap/TVL of the category's live-token peers, or null. */
+  category_median: number | null;
   growth_multiplier: number;
   maturity_multiplier: number;
   evidence: 'strong' | 'thin' | 'limited';
@@ -399,11 +401,17 @@ function holdDaysFor(age: number | null): number {
   return 30;
 }
 
+/** Whether the category's only farmer action is a vault deposit. */
+function isVaultCategory(p: SnapshotProtocol): boolean {
+  const c = (p.category ?? '').toLowerCase();
+  return c.includes('risk curator') || c.includes('curator') || c.includes('allocator');
+}
+
 /** The category's one action, in words a farmer can follow. */
 function actionFor(p: SnapshotProtocol, capital: number, chain: string): string {
   const c = (p.category ?? '').toLowerCase();
   const name = p.name;
-  if (c.includes('risk curator') || c.includes('curator') || c.includes('allocator')) {
+  if (isVaultCategory(p)) {
     return `Deposit $${capital} of USDC into a ${name} vault on ${chain} and keep the vault shares.`;
   }
   if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) {
@@ -434,11 +442,15 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
  * a points program, an airdrop, or a yield the snapshot does not show:
  * step 5 says to check the protocol's own page and to verify, and step 6
  * says the position is worth keeping only while the protocol is used.
+ * Step 3 narrows for vault products: a curator vault has no borrow, swap
+ * or vote for the farmer to do, so its weekly action is checking the
+ * position and topping up the deposit, not the generic list.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
+  const vault = isVaultCategory(p);
   return [
     {
       text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.',
@@ -450,11 +462,17 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       cost: `$${capital} of capital and about $${capital >= 150 ? 8 : 4} of gas`,
       time: '15 minutes to set up',
     },
-    {
-      text: 'Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.',
-      cost: 'about $2 of gas a week',
-      time: '10 minutes a week',
-    },
+    vault
+      ? {
+          text: 'Once a week, check the vault position and add a small top-up only if you plan to increase the deposit.',
+          cost: 'no fee to check; about $2 of gas if you top up',
+          time: '10 minutes a week',
+        }
+      : {
+          text: 'Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.',
+          cost: 'about $2 of gas a week',
+          time: '10 minutes a week',
+        },
     {
       text: `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot.`,
       cost: `the $${capital} stays in the position`,
@@ -507,6 +525,7 @@ export function radarRow(row: BoardRow): RadarRow {
     ratio: row.model.ratio,
     ratio_source: row.model.ratio_source,
     category_peers: row.model.category_peers,
+    category_median: row.peers.category_median,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
     evidence: row.evidence,
